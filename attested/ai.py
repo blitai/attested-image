@@ -25,6 +25,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import ssl
 import time
 import uuid
@@ -39,10 +40,13 @@ API_HOST = "api.anthropic.com"
 API_VERSION = "2023-06-01"
 FILES_BETA = "files-api-2025-04-14"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+TITLES_BETA = "thinking-display-titles-2026-12-01"
+BINDING_BETA = "thinking-binding-controls-2026-08-01"
 KEY_SECRET = os.environ["BLIT_AI_KEY_SECRET"]  # the model provider's API key, by name
 # As the proxy: the models and server tools the frontend uses, unless the
 # relay passes its (environment-configured) lists.
-DEFAULT_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]
+DEFAULT_MODELS = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5",
+                  "claude-haiku-5-5", "claude-fable-5-1"]
 DEFAULT_SERVER_TOOLS = ["code_execution_20260120"]
 MAX_TOKENS_CAP = 65536
 MAX_TOOLS = 128
@@ -185,7 +189,7 @@ def _validate(body, allow):
     sp = body.get("systemPrompt")
     if not sp or not (isinstance(sp, str) or (isinstance(sp, dict) and isinstance(sp.get("static"), str) and sp["static"])):
         raise ApiError(400, "systemPrompt must be a string or { static, dynamic? }")
-    model = body.get("model") or "claude-opus-5-5"
+    model = body.get("model") or "claude-opus-5-6"
     if model not in (allow.get("models") or DEFAULT_MODELS):
         raise ApiError(400, f"Model not allowed: {str(model)[:64]}")
     tools = body.get("tools")
@@ -200,7 +204,7 @@ def _validate(body, allow):
 
 
 def _uses_classifiers(model):
-    return model.startswith(("claude-fable-", "claude-mythos-", "claude-opus-5", "claude-sonnet-5-5"))
+    return model.startswith(("claude-fable-", "claude-mythos-", "claude-opus-5", "claude-sonnet-5-"))
 
 
 def _params(body, model, stream):
@@ -224,10 +228,14 @@ def _params(body, model, stream):
             p[k] = body[k]
     if body.get("tools"):
         p["tools"] = body["tools"]
+    if stream and re.fullmatch(r"container_[A-Za-z0-9]{8,64}", str(body.get("container") or "")):
+        p["container"] = body["container"]
     betas = [FILES_BETA]
     if stream and _uses_classifiers(model):
         p["fallbacks"] = "default"
         betas.append(FALLBACK_BETA)
+    if stream and (body.get("thinking") or {}).get("display") == "titles":
+        betas.append(TITLES_BETA)
     return p, betas
 
 
@@ -270,8 +278,17 @@ class Reply:
 def _stream_chat(body, model, reply):
     """Streams the reply's events into chunks; the usage."""
     params, betas = _params(body, model, stream=True)
-    conn, resp = _request("POST", "/v1/messages", body=json.dumps(params).encode(), stream=True,
-                          headers={"content-type": "application/json", "anthropic-beta": ",".join(betas)})
+    send = lambda: _request("POST", "/v1/messages", body=json.dumps(params).encode(), stream=True,
+                            headers={"content-type": "application/json", "anthropic-beta": ",".join(betas)})
+    try:
+        conn, resp = send()
+    except ApiError as e:
+        # As the proxy: go on without earlier thinking the provider refuses.
+        if e.status != 400 or "bound to a different conversation" not in str(e) or not params.get("thinking"):
+            raise
+        betas.append(BINDING_BETA)
+        params["thinking"] = {**params["thinking"], "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+        conn, resp = send()
     usage, buf, last, sent, capped, failed = {}, [], time.time(), 0, False, None
     last_cancel_check = time.time()
     try:

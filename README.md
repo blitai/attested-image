@@ -2,8 +2,11 @@
 
 This repository holds the source of the machine image that Blit's
 zero-knowledge projects run on. It covers every program on those machines that
-ever handles a project key or decrypted project data. Use it to check the
-machines yourself.
+ever handles a project key, runs with privileges, or can send anything off the
+machine. The solver and processing functions also see decrypted project data,
+but only inside a sandbox with no network, no key and no privileges; they are
+identified by published hashes rather than included here. Use this repository
+to check the machines yourself.
 
 Each commit here matches one published image. The commit's date is the build
 date the image was made with, and the tag names the release.

@@ -53,6 +53,7 @@ WRITABLE = re.compile(
     r"|perf/(?:compute|stream)_cfg\d+_excite[\w(),]{1,24}_pid\d+\.json"
     r"|port_modes/(?:ports\.json|port_\w{1,24}_mode_\d+_[EH]\.csv)"
     r"|model\.(?:csv|pdf)"
+    r"|(?:runs/run_\d+/)?mesh/(?:Initial|Refined)\.bin"          # frequency domain: the mesh before and after refinement
     rf"|(?:runs/run_\d+/)?(?:{_FOLDER}/)?(?:{_FILE})"
     r")")
 DELETABLE = re.compile(r"v\d+/results/.+", re.S)
@@ -60,7 +61,7 @@ DELETABLE = re.compile(r"v\d+/results/.+", re.S)
 # beam results beside a run's own.
 WRITABLE_SERVICE = re.compile(WRITABLE.pattern + "|" + "|".join((
     r"tmp/(?:model\.json|model\.step|geometry\.json|mesh_simulation\.json|stl\.json|export\.step)",
-    r"v\d+/mesh\.json",
+    r"v\d+/(?:mesh\.json|fem_mesh\.bin)",
     rf"v\d+/results/(?:runs/run_\d+/)?{_FOLDER}/(?:E|H|RotH)-Field {_FREQ} \[Beam\d+\](?: \(Surface\))?\.vtkjs",
 )))
 # An optimization: the optimizer's own files, and what its headless app writes.
@@ -376,13 +377,22 @@ def _span(header, size):
     return first, last
 
 
-class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+if hasattr(socketserver, "UnixStreamServer"):   # not on Windows: the desktop app uses _TCPServer there
+    class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+        request_queue_size = 128
+
+
+class _TCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """The desktop app's broker: a port on 127.0.0.1 (no unix sockets on Windows)."""
     daemon_threads = True
     request_queue_size = 128
+    allow_reuse_address = True
 
 
 class Broker:
-    """Serve one run's project folder on a unix socket until stop()."""
+    """Serve one run's project folder on a unix socket until stop(). `sock` may
+    instead be a (host, port) address (the desktop app): see .port."""
 
     def __init__(self, sock, s3, files, bucket, prefix, audit=None, writable=WRITABLE, deletable=DELETABLE, read_only=False):
         self.s3, self.files, self.bucket, self.prefix, self.audit = s3, files, bucket, prefix, audit
@@ -392,12 +402,16 @@ class Broker:
         self.writable, self.deletable, self.read_only = writable, deletable, read_only
         self.refused_names, self.last_active = set(), time.time()
         self._plain = _Plaintexts()
-        os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
-        if os.path.exists(sock):
-            os.remove(sock)
         self.sock = sock
-        self.server = _Server(sock, _Handler)
-        os.chmod(sock, 0o600)
+        if isinstance(sock, tuple):
+            self.server = _TCPServer(sock, _Handler)
+            self.port = self.server.server_address[1]
+        else:
+            os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
+            if os.path.exists(sock):
+                os.remove(sock)
+            self.server = _Server(sock, _Handler)
+            os.chmod(sock, 0o600)
         self.server.broker = self
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
